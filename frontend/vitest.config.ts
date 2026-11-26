@@ -8,7 +8,9 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.tsx'],
-    include: ['src/**/*.{test,spec}.{ts,tsx}'],
+    // `*.unit.test.ts` under e2e/ is deliberately narrow: the Playwright
+    // specs there are `*.spec.ts` and must never be collected by vitest.
+    include: ['src/**/*.{test,spec}.{ts,tsx}', 'e2e/**/*.unit.test.ts'],
     testTimeout: 30000,
     deps: {
       inline: ['@tanstack/react-query', 'react', 'react-dom', 'react-router-dom'],
