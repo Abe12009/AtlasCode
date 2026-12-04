@@ -6,7 +6,15 @@ import type { Page } from '@playwright/test';
 
 // package.json sets "type": "module", so there is no __dirname here.
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DB_PATH = path.resolve(HERE, '../../backend/atlascode.db');
+
+/** The dev database, or whatever `ATLASCODE_E2E_DB` points at. The override
+ * exists so `unlock-lessons.unit.test.ts` can exercise the locked-database
+ * path against a throwaway file instead of the real one. */
+function dbPath(): string {
+  return process.env.ATLASCODE_E2E_DB
+    ? path.resolve(process.env.ATLASCODE_E2E_DB)
+    : path.resolve(HERE, '../../backend/atlascode.db');
+}
 
 /**
  * Seed one LessonProgress row per lesson, which is the exact thing the gate
@@ -23,40 +31,57 @@ const DB_PATH = path.resolve(HERE, '../../backend/atlascode.db');
  * no-op and a lesson the user has genuinely started keeps its real status.
  */
 const UNLOCK = `
-import sqlite3, sys
+import sqlite3, sys, time
 from datetime import datetime, timezone
 
 db, email, *lesson_ids = sys.argv[1:]
 now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
-con = sqlite3.connect(db)
-try:
-    row = con.execute("select id from users where email = ?", (email,)).fetchone()
-    if row is None:
-        print("no-user")
-        raise SystemExit(0)
-    user_id = row[0]
-    seeded = 0
-    for lesson_id in lesson_ids:
-        existing = con.execute(
-            "select 1 from lesson_progress where user_id = ? and lesson_id = ?",
-            (user_id, int(lesson_id)),
-        ).fetchone()
-        if existing:
+
+# uvicorn holds the same file while the suite runs, so a write here can land on
+# a busy database. That is transient and worth retrying. Anything still failing
+# after the backoff exits non-zero: the caller turns it into a thrown error, so
+# the spec dies at the seed instead of twenty seconds later as a missing
+# element. A swallowed failure here is what made that shape confusing before.
+ATTEMPTS = 4
+for attempt in range(1, ATTEMPTS + 1):
+    con = None
+    try:
+        con = sqlite3.connect(db, timeout=0.5)
+        row = con.execute("select id from users where email = ?", (email,)).fetchone()
+        if row is None:
+            print(f"unlock-lessons: no user with email {email} in {db}", file=sys.stderr)
+            raise SystemExit(3)
+        user_id = row[0]
+        seeded = 0
+        for lesson_id in lesson_ids:
+            existing = con.execute(
+                "select 1 from lesson_progress where user_id = ? and lesson_id = ?",
+                (user_id, int(lesson_id)),
+            ).fetchone()
+            if existing:
+                continue
+            con.execute(
+                "insert into lesson_progress"
+                " (user_id, lesson_id, status, xp_earned, current_block, created_at, updated_at)"
+                " values (?, ?, 'ready', 0, 0, ?, ?)",
+                (user_id, int(lesson_id), now, now),
+            )
+            seeded += 1
+        con.commit()
+        print(seeded)
+        break
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower() and attempt < ATTEMPTS:
+            time.sleep(0.2 * attempt)
             continue
-        con.execute(
-            "insert into lesson_progress"
-            " (user_id, lesson_id, status, xp_earned, current_block, created_at, updated_at)"
-            " values (?, ?, 'ready', 0, 0, ?, ?)",
-            (user_id, int(lesson_id), now, now),
+        print(
+            f"unlock-lessons: {exc} (attempt {attempt}/{ATTEMPTS}, db={db})",
+            file=sys.stderr,
         )
-        seeded += 1
-    con.commit()
-    print(seeded)
-except sqlite3.OperationalError as exc:
-    # A fresh checkout may not have migrated yet; not a failure.
-    print(f"skipped ({exc})")
-finally:
-    con.close()
+        raise SystemExit(2)
+    finally:
+        if con is not None:
+            con.close()
 `;
 
 /**
@@ -70,17 +95,30 @@ finally:
  * same way `reset-auth-attempts.ts` does it.
  *
  * Returns false when no interpreter or database could be found, so callers can
- * decide whether that is fatal.
+ * decide whether that is fatal. THROWS when python ran and could not seed --
+ * a locked database, a missing user, a table that is not there. That case used
+ * to be swallowed, which left the account locked and failed the spec much
+ * later as an unexplained missing element.
  */
 export function unlockLessons(email: string, lessonIds: number[]): boolean {
-  if (!existsSync(DB_PATH) || lessonIds.length === 0) return false;
-  const args = [DB_PATH, email, ...lessonIds.map(String)];
+  const db = dbPath();
+  if (!existsSync(db) || lessonIds.length === 0) return false;
+  const args = [db, email, ...lessonIds.map(String)];
   for (const binary of ['python', 'python3']) {
     try {
       execFileSync(binary, ['-c', UNLOCK, ...args], { encoding: 'utf8' });
       return true;
-    } catch {
-      // Try the next interpreter name before giving up.
+    } catch (err) {
+      const failure = err as NodeJS.ErrnoException & { status?: number | null; stderr?: Buffer | string };
+      // ENOENT is "this interpreter name does not exist here" -- the only case
+      // worth trying the next name for. Everything else is the script telling
+      // us it could not seed, and must not be hidden behind that retry.
+      if (failure.code === 'ENOENT') continue;
+      const detail = String(failure.stderr ?? '').trim() || failure.message;
+      throw new Error(
+        `unlockLessons: could not seed lesson_progress for ${email} ` +
+          `(lessons ${lessonIds.join(', ')}; ${binary} exited ${failure.status}). ${detail}`,
+      );
     }
   }
   return false;
