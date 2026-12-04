@@ -15,6 +15,33 @@ interface AuthContextType {
   logout: () => void;
   refreshProfile: () => Promise<void>;
   refreshUser: () => Promise<void>;
+  /** True when a stored token could not be checked because the backend was
+   * unreachable or failed (network error, 5xx, ...). The token is kept: this
+   * says nothing about whether it is still valid. */
+  sessionUnavailable: boolean;
+  /** Check the stored token again after `sessionUnavailable`. */
+  retrySession: () => Promise<void>;
+}
+
+const DISABLED_ACCOUNT_DETAIL = 'This account has been disabled';
+
+/**
+ * Whether a failed /auth/me or /auth/profile means the session is over.
+ *
+ * Only two answers say that, and both come from the backend looking at the
+ * token itself (app/core/dependencies.py:get_current_user):
+ *  - 401: the token did not decode, has expired, or names a user that does
+ *    not exist (a deleted account, an unknown subject);
+ *  - 403 "This account has been disabled": the account was suspended.
+ * Everything else -- no response at all, a 5xx, a 502 from a proxy, a 404 from
+ * the wrong server -- is about the request, not the token, and must not sign
+ * anyone out.
+ */
+function isDeadSession(err: unknown): boolean {
+  const response = (err as { response?: { status?: number; data?: { detail?: string } } }).response;
+  if (!response) return false;
+  if (response.status === 401) return true;
+  return response.status === 403 && response.data?.detail === DISABLED_ACCOUNT_DETAIL;
 }
 
 /** Exchange a Firebase ID token for an AtlasCode session. */
@@ -31,30 +58,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<StudentProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [sessionUnavailable, setSessionUnavailable] = useState(false);
 
   const loadUser = async () => {
     const token = apiClient.getAuthToken();
     if (!token) {
+      setSessionUnavailable(false);
       setLoading(false);
       return;
     }
 
     try {
       const userData = await authApi.getMe();
-      setUser(userData);
       const profileData = await authApi.getProfile();
+      setUser(userData);
       setProfile(profileData);
+      setSessionUnavailable(false);
     } catch (err: unknown) {
-      const axiosError = err as { response?: { status?: number; data?: { detail?: string } } };
-      if (axiosError.response?.status === 403 && axiosError.response.data?.detail === 'This account has been disabled') {
-        sessionStorage.setItem(AUTH_NOTICE_KEY, axiosError.response.data.detail);
-      }
-      apiClient.setAuthToken(null);
       setUser(null);
       setProfile(null);
+      if (isDeadSession(err)) {
+        const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+        if (detail === DISABLED_ACCOUNT_DETAIL) {
+          sessionStorage.setItem(AUTH_NOTICE_KEY, detail);
+        }
+        apiClient.setAuthToken(null);
+        setSessionUnavailable(false);
+      } else {
+        // Keep the token. Discarding it here is what used to turn one failed
+        // request at app start into a logout: the next request went out with
+        // no token, drew a 401, and the client sent the user to /login.
+        setSessionUnavailable(true);
+      }
     } finally {
       setLoading(false);
     }
+  };
+
+  const retrySession = async () => {
+    setLoading(true);
+    await loadUser();
   };
 
   useEffect(() => {
@@ -88,6 +131,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     apiClient.setAuthToken(null);
     setUser(null);
     setProfile(null);
+    setSessionUnavailable(false);
   };
 
   const refreshProfile = async () => {
@@ -117,6 +161,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         logout,
         refreshProfile,
         refreshUser,
+        sessionUnavailable,
+        retrySession,
       }}
     >
       {children}

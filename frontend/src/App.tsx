@@ -6,6 +6,7 @@ import { LoadingFallback } from './components/LoadingFallback';
 import { lazy, Suspense, useEffect } from 'react';
 import { useTranslation } from './hooks/useTranslation';
 import { RouteErrorBoundary } from './components/RouteErrorBoundary';
+import { SessionUnavailable } from './components/SessionUnavailable';
 
 const Landing = lazy(() => import('./pages/Landing').then(m => ({ default: m.Landing })));
 const Login = lazy(() => import('./pages/Login').then(m => ({ default: m.Login })));
@@ -41,13 +42,18 @@ const queryClient = new QueryClient({
 });
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { user, loading } = useAuth();
+  const { user, loading, sessionUnavailable } = useAuth();
 
   if (loading) {
     return <LoadingFallback />;
   }
 
   if (!user) {
+    // Still holding a token we could not check (backend down, 5xx): offer a
+    // retry instead of the login page, which would read as being signed out.
+    if (sessionUnavailable) {
+      return <SessionUnavailable />;
+    }
     return <Navigate to="/login" replace />;
   }
 
