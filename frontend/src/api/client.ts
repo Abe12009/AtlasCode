@@ -1,4 +1,5 @@
 import axios, { AxiosError, type AxiosInstance, type InternalAxiosRequestConfig } from 'axios';
+import { redirectToLogin } from './navigation';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
 
@@ -23,7 +24,6 @@ const DISABLED_ACCOUNT_DETAIL = 'This account has been disabled';
 
 class ApiClient {
   private client: AxiosInstance;
-  private refreshTokenPromise: Promise<string> | null = null;
 
   constructor() {
     this.client = axios.create({
@@ -46,61 +46,31 @@ class ApiClient {
 
     this.client.interceptors.response.use(
       (response) => response,
-      async (error: AxiosError) => {
-        const originalRequest = error.config as InternalAxiosRequestConfig & { _retry?: boolean };
-
+      (error: AxiosError) => {
         if (
           error.response?.status === 403 &&
           (error.response.data as { detail?: string } | undefined)?.detail === DISABLED_ACCOUNT_DETAIL
         ) {
           localStorage.removeItem('access_token');
           sessionStorage.setItem(AUTH_NOTICE_KEY, DISABLED_ACCOUNT_DETAIL);
-          window.location.href = '/login';
+          redirectToLogin();
           return Promise.reject(error);
         }
 
-        if (error.response?.status === 401 && !originalRequest._retry) {
-          originalRequest._retry = true;
-
-          try {
-            const token = await this.refreshToken();
-            if (originalRequest.headers) {
-              originalRequest.headers.Authorization = `Bearer ${token}`;
-            }
-            return this.client(originalRequest);
-          } catch {
-            localStorage.removeItem('access_token');
-            window.location.href = '/login';
-            return Promise.reject(error);
-          }
+        // A 401 means the backend rejected the token itself: expired, signed
+        // with another key, or naming an account that no longer exists. There
+        // is no refresh endpoint to try -- the backend has never had one, and
+        // the old attempt to call it only sent "Bearer null" to a 404 -- so
+        // the session is over. Only a 401 does this: a network error or a
+        // 5xx says nothing about the token and must not sign anyone out.
+        if (error.response?.status === 401) {
+          localStorage.removeItem('access_token');
+          redirectToLogin();
         }
 
         return Promise.reject(error);
       }
     );
-  }
-
-  private async refreshToken(): Promise<string> {
-    if (this.refreshTokenPromise) {
-      return this.refreshTokenPromise;
-    }
-
-    this.refreshTokenPromise = (async () => {
-      const response = await this.client.post('/auth/refresh', {}, {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem('access_token')}`,
-        },
-      });
-      const { access_token } = response.data;
-      localStorage.setItem('access_token', access_token);
-      return access_token;
-    })();
-
-    try {
-      return await this.refreshTokenPromise;
-    } finally {
-      this.refreshTokenPromise = null;
-    }
   }
 
   async get<T>(url: string, params?: Record<string, unknown>): Promise<T> {
