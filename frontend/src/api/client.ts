@@ -22,6 +22,21 @@ export function getWsBaseUrl(): string {
 export const AUTH_NOTICE_KEY = 'atlas_auth_notice';
 const DISABLED_ACCOUNT_DETAIL = 'This account has been disabled';
 
+/**
+ * The only 401 details that mean the session itself is over. Both come from
+ * backend/app/core/dependencies.py: "Could not validate credentials" is
+ * get_current_user's credentials_exception (bad, expired or foreign token,
+ * deleted account, unknown subject), and "Not authenticated" is what
+ * OAuth2PasswordBearer (oauth2_scheme there) answers when the request has no
+ * Authorization header. backend/tests/test_session_401_contract.py pins both,
+ * so a rename there fails a test instead of silently disabling the logout.
+ *
+ * Every other 401 is about a credential the user just typed -- a wrong
+ * password at login, change-password or delete-account, a rejected Firebase
+ * token -- and goes back to the caller untouched, so the page can show it.
+ */
+const SESSION_401_DETAILS: readonly string[] = ['Could not validate credentials', 'Not authenticated'];
+
 class ApiClient {
   private client: AxiosInstance;
 
@@ -57,13 +72,14 @@ class ApiClient {
           return Promise.reject(error);
         }
 
-        // A 401 means the backend rejected the token itself: expired, signed
-        // with another key, or naming an account that no longer exists. There
-        // is no refresh endpoint to try -- the backend has never had one, and
-        // the old attempt to call it only sent "Bearer null" to a 404 -- so
-        // the session is over. Only a 401 does this: a network error or a
-        // 5xx says nothing about the token and must not sign anyone out.
-        if (error.response?.status === 401) {
+        // A session 401 means the backend rejected the token itself: expired,
+        // signed with another key, or naming an account that no longer
+        // exists. There is no refresh endpoint to try -- the backend has never
+        // had one -- so the session is over. Only those 401s do this: a wrong
+        // password also draws a 401, and a network error or a 5xx says
+        // nothing about the token; none of them may sign anyone out.
+        const detail = (error.response?.data as { detail?: unknown } | undefined)?.detail;
+        if (error.response?.status === 401 && typeof detail === 'string' && SESSION_401_DETAILS.includes(detail)) {
           localStorage.removeItem('access_token');
           redirectToLogin();
         }
