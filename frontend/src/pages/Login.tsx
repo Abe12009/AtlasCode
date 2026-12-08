@@ -6,7 +6,7 @@ import { useTranslation } from '../hooks/useTranslation';
 import { Code, Loader2, Mail, Lock } from 'lucide-react';
 import { Button, Input, PasswordInput, Card, Alert, cn } from '../components/ui';
 import { GoogleIcon } from '../components/icons/BrandIcons';
-import { describeFirebaseAuthError } from '../lib/firebase';
+import { googleSignInErrorKey, passwordLoginErrorKey } from '../lib/loginErrors';
 import { authApi } from '../api/services';
 import { AUTH_NOTICE_KEY } from '../api/client';
 
@@ -45,8 +45,7 @@ export function Login() {
       await login(email, password);
       navigate('/app/dashboard');
     } catch (err: unknown) {
-      const axiosError = err as { response?: { data?: { detail?: string } } };
-      setError(axiosError.response?.data?.detail || t('auth.login_failed'));
+      setError(t(passwordLoginErrorKey(err)));
     } finally {
       setLoading(false);
     }
@@ -59,7 +58,8 @@ export function Login() {
       await loginWithGoogle();
       navigate('/app/dashboard');
     } catch (err: unknown) {
-      setError(describeFirebaseAuthError(err));
+      const key = googleSignInErrorKey(err);
+      if (key) setError(t(key));
     } finally {
       setOauthLoading(null);
     }
