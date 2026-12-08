@@ -20,7 +20,7 @@ test.use({ viewport: { width: 1280, height: 800 }, colorScheme: 'light' });
 
 type Lang = 'en' | 'fr' | 'ar';
 type Locale = {
-  auth: { sign_in: string };
+  auth: { sign_in: string; invalid_credentials: string };
   common: { error: string };
   profile_page: { settings: string; delete_account: string; delete_account_type_to_confirm: string };
   settings: { change_password: string; current_password_incorrect: string };
@@ -29,6 +29,8 @@ const locale = (lng: Lang): Locale =>
   JSON.parse(readFileSync(new URL(`../src/locales/${lng}.json`, import.meta.url), 'utf8'));
 
 const WRONG_PASSWORD = 'definitely-not-the-password';
+/** The backend's own 401 detail for a bad login: English, whatever the UI language. */
+const BACKEND_LOGIN_DETAIL = 'Incorrect email or password';
 
 /**
  * registerNewUser leaves an init script that writes its token back into
@@ -103,6 +105,10 @@ for (const lng of ['en', 'fr', 'ar'] as const) {
     await expect(alert).toBeVisible({ timeout: 10000 });
     await page.waitForTimeout(500);
     await expect(alert).toBeVisible();
+    // The message is chosen from the 401 and shown in the page's language,
+    // not the backend's English detail passed through.
+    await expect(alert).toContainText(L.auth.invalid_credentials);
+    if (lng !== 'en') await expect(alert).not.toContainText(BACKEND_LOGIN_DETAIL);
     expect(await markerSurvived(page), 'the page must not have reloaded').toBe(true);
     expect(loads, 'no page load after the click').toBe(0);
     await expect(page.locator('#email')).toHaveValue(user.email);

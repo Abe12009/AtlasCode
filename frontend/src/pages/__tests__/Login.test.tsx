@@ -51,7 +51,7 @@ describe('Login Page', () => {
 
   it('shows error when login fails', async () => {
     authApi.login.mockRejectedValue({
-      response: { data: { detail: 'Incorrect email or password' } },
+      response: { status: 401, data: { detail: 'Incorrect email or password' } },
     });
     
     await renderWithProviders(<Login />);
